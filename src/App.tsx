@@ -80,6 +80,101 @@ export function extractYear(dateStr?: string): number | undefined {
   return match ? parseInt(match[1], 10) : undefined;
 }
 
+// Target co-researchers (공동연구원) with flexible hyphen/space/order name matching
+const CO_RESEARCHERS: {
+  name: string;
+  tokenPatterns: RegExp[];
+  surnamePattern: RegExp;
+  givenPattern: RegExp;
+}[] = [
+  {
+    name: 'Kyung Chun Kim',
+    tokenPatterns: [/\bkyung[\s-]*chun[\s-]+kim\b/, /\bkim[\s-]+kyung[\s-]*chun\b/],
+    surnamePattern: /^kim$/,
+    givenPattern: /^kyung[\s-]*chun$/,
+  },
+  {
+    name: 'Eunseop Yeom',
+    tokenPatterns: [/\beun[\s-]*seop[\s-]+yeom\b/, /\byeom[\s-]+eun[\s-]*seop\b/],
+    surnamePattern: /^yeom$/,
+    givenPattern: /^eun[\s-]*seop$/,
+  },
+  {
+    name: 'Cheolhyeon Kwon',
+    tokenPatterns: [/\bcheol[\s-]*hyeon[\s-]+kwon\b/, /\bkwon[\s-]+cheol[\s-]*hyeon\b/],
+    surnamePattern: /^kwon$/,
+    givenPattern: /^cheol[\s-]*hyeon$/,
+  },
+  {
+    name: 'Yoojeong Noh',
+    tokenPatterns: [/\byoo[\s-]*jeong[\s-]+noh\b/, /\bnoh[\s-]+yoo[\s-]*jeong\b/],
+    surnamePattern: /^noh$/,
+    givenPattern: /^yoo[\s-]*jeong$/,
+  },
+  {
+    name: 'Chung-Hwan Jeon',
+    tokenPatterns: [/\bchung[\s-]*hwan[\s-]+jeon\b/, /\bjeon[\s-]+chung[\s-]*hwan\b/],
+    surnamePattern: /^jeon$/,
+    givenPattern: /^chung[\s-]*hwan$/,
+  },
+  {
+    name: 'Sechul Oh',
+    tokenPatterns: [/\bse[\s-]*chul[\s-]+oh\b/, /\boh[\s-]+se[\s-]*chul\b/],
+    surnamePattern: /^oh$/,
+    givenPattern: /^se[\s-]*chul$/,
+  },
+  {
+    name: 'Ji Hwan Jeong',
+    tokenPatterns: [/\bji[\s-]*hwan[\s-]+jeong\b/, /\bjeong[\s-]+ji[\s-]*hwan\b/],
+    surnamePattern: /^jeong$/,
+    givenPattern: /^ji[\s-]*hwan$/,
+  },
+  {
+    name: 'Oi Lun Li',
+    tokenPatterns: [
+      /\boi[\s-]*lun[\s-]+(?:[a-z.]+[\s-]+)?li\b/,
+      /\bli[\s-]+(?:[a-z.]+[\s-]+)?oi[\s-]*lun\b/,
+    ],
+    surnamePattern: /^li$/,
+    givenPattern: /^(?:[a-z.]+[\s-]+)?oi[\s-]*lun(?:[\s-]+[a-z.]+)?$/,
+  },
+  {
+    name: 'Seungho Kim',
+    tokenPatterns: [/\bseung[\s-]*ho[\s-]+kim\b/, /\bkim[\s-]+seung[\s-]*ho\b/],
+    surnamePattern: /^kim$/,
+    givenPattern: /^seung[\s-]*ho$/,
+  },
+  {
+    name: 'Jaeseon Lee',
+    tokenPatterns: [/\bjae[\s-]*seon[\s-]+lee\b/, /\blee[\s-]+jae[\s-]*seon\b/],
+    surnamePattern: /^lee$/,
+    givenPattern: /^jae[\s-]*seon$/,
+  },
+];
+
+export function findMatchingCoResearchers(authors?: string): string[] {
+  if (!authors) return [];
+  const normalized = authors.toLowerCase().replace(/[\u2010-\u2015\u2212]/g, '-');
+  const tokens = normalized
+    .split(/[;,]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  return CO_RESEARCHERS.filter(({ tokenPatterns, surnamePattern, givenPattern }) => {
+    // Match within a single author entry (e.g. "Kyung Chun Kim", "Kyung-Chun Kim", "Kim Kyung Chun")
+    if (tokens.some((token) => tokenPatterns.some((regex) => regex.test(token)))) {
+      return true;
+    }
+    // Match "Surname, Given" split across adjacent comma-separated tokens
+    for (let i = 0; i < tokens.length - 1; i++) {
+      if (surnamePattern.test(tokens[i]) && givenPattern.test(tokens[i + 1])) {
+        return true;
+      }
+    }
+    return false;
+  }).map(({ name }) => name);
+}
+
 // In-memory cache for search responses during session
 // Key: query + count + start + view
 const apiResponseCache = new Map<string, any>();
@@ -107,6 +202,169 @@ async function runWithConcurrency<T>(
   const workers = Array.from({ length: Math.min(concurrencyLimit, tasks.length) }, () => worker());
   await Promise.all(workers);
   return results;
+}
+
+// In-memory cache for full author lists (by normalized DOI or title|year)
+const fullAuthorsCache = new Map<string, string>();
+
+function extractOpenAlexAuthors(authorships?: any[]): string {
+  if (!Array.isArray(authorships) || authorships.length === 0) return '';
+  return authorships
+    .map((a: any) => cleanText(a?.raw_author_name || a?.author?.display_name || '').trim())
+    .filter(Boolean)
+    .join(', ');
+}
+
+// Enrich publications with full author lists via OpenAlex (Scopus STANDARD view only returns first author)
+async function enrichAllAuthors(
+  pubs: Publication[],
+  onUpdate: (updated: Publication[]) => void,
+  onStatus?: (status: string) => void
+): Promise<Publication[]> {
+  if (pubs.length === 0) return pubs;
+
+  // 1. Collect DOIs eligible for batch OpenAlex lookup (no comma/pipe in DOI)
+  const batchDois: string[] = [];
+  const specialDois: string[] = [];
+  const seenBatch = new Set<string>();
+  const seenSpecial = new Set<string>();
+
+  for (const pub of pubs) {
+    if (!pub.doi) continue;
+    const cacheKey = `doi:${pub.doi}`;
+    if (fullAuthorsCache.has(cacheKey)) continue;
+    if (pub.doi.includes(',') || pub.doi.includes('|')) {
+      if (!seenSpecial.has(pub.doi)) {
+        seenSpecial.add(pub.doi);
+        specialDois.push(pub.doi);
+      }
+    } else if (!seenBatch.has(pub.doi)) {
+      seenBatch.add(pub.doi);
+      batchDois.push(pub.doi);
+    }
+  }
+
+  const applyCachedAuthors = (list: Publication[]): Publication[] =>
+    list.map((pub) => {
+      if (pub.doi) {
+        const cached = fullAuthorsCache.get(`doi:${pub.doi}`);
+        if (cached) return { ...pub, authors: cached };
+      }
+      const normTitle = normalizeTitle(pub.title);
+      if (normTitle.length >= 8) {
+        const cachedByTitle = fullAuthorsCache.get(`title:${normTitle}|${pub.publicationYear || ''}`);
+        if (cachedByTitle) return { ...pub, authors: cachedByTitle };
+      }
+      return pub;
+    });
+
+  // 2. Batch fetch by DOI (up to 45 DOIs per request)
+  const CHUNK_SIZE = 45;
+  const chunks: string[][] = [];
+  for (let i = 0; i < batchDois.length; i += CHUNK_SIZE) {
+    chunks.push(batchDois.slice(i, i + CHUNK_SIZE));
+  }
+
+  if (chunks.length > 0) {
+    if (onStatus) onStatus(`전체 저자 정보 조회 중... (DOI 배치 ${chunks.length}건)`);
+    const batchTasks = chunks.map((chunk) => async () => {
+      const filterVal = chunk.map((d) => `https://doi.org/${d}`).join('|');
+      const url = `https://api.openalex.org/works?filter=doi:${encodeURIComponent(filterVal)}&per-page=50&select=doi,authorships`;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 12000);
+      try {
+        const res = await fetch(url, { signal: controller.signal });
+        if (!res.ok) return;
+        const json: any = await res.json();
+        for (const work of json?.results || []) {
+          const normDoi = normalizeDoi(work?.doi);
+          const authors = extractOpenAlexAuthors(work?.authorships);
+          if (normDoi && authors) {
+            fullAuthorsCache.set(`doi:${normDoi}`, authors);
+          }
+        }
+      } catch {
+        // Non-fatal: keep Scopus dc:creator fallback
+      } finally {
+        clearTimeout(timeoutId);
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    });
+
+    await runWithConcurrency(batchTasks, 2);
+    onUpdate(applyCachedAuthors(pubs));
+  }
+
+  // 3. Handle special DOIs individually if any
+  if (specialDois.length > 0) {
+    const specialTasks = specialDois.map((doi) => async () => {
+      const url = `https://api.openalex.org/works/https://doi.org/${encodeURIComponent(doi)}?select=doi,authorships`;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      try {
+        const res = await fetch(url, { signal: controller.signal });
+        if (!res.ok) return;
+        const work: any = await res.json();
+        const authors = extractOpenAlexAuthors(work?.authorships);
+        if (authors) {
+          fullAuthorsCache.set(`doi:${doi}`, authors);
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    });
+    await runWithConcurrency(specialTasks, 2);
+  }
+
+  // 4. For papers still missing full authors (no DOI or not matched by DOI), try exact title + year match
+  const remaining = pubs.filter((pub) => {
+    if (pub.doi && fullAuthorsCache.has(`doi:${pub.doi}`)) return false;
+    const normTitle = normalizeTitle(pub.title);
+    if (normTitle.length < 8) return false;
+    const titleKey = `title:${normTitle}|${pub.publicationYear || ''}`;
+    return !fullAuthorsCache.has(titleKey);
+  });
+
+  if (remaining.length > 0) {
+    if (onStatus) onStatus(`DOI 미매칭 논문 저자 정보 조회 중... (${remaining.length}건)`);
+    const titleTasks = remaining.map((pub) => async () => {
+      const normTitle = normalizeTitle(pub.title);
+      const titleKey = `title:${normTitle}|${pub.publicationYear || ''}`;
+      const cleanQuery = pub.title.replace(/[,:|]/g, ' ').trim();
+      const yearFilter = pub.publicationYear ? `&filter=publication_year:${pub.publicationYear}` : '';
+      const url = `https://api.openalex.org/works?search=${encodeURIComponent(cleanQuery)}${yearFilter}&per-page=3&select=title,publication_year,authorships`;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      try {
+        const res = await fetch(url, { signal: controller.signal });
+        if (!res.ok) return;
+        const json: any = await res.json();
+        for (const work of json?.results || []) {
+          if (normalizeTitle(work?.title) === normTitle) {
+            const authors = extractOpenAlexAuthors(work?.authorships);
+            if (authors) {
+              fullAuthorsCache.set(titleKey, authors);
+              if (pub.doi) fullAuthorsCache.set(`doi:${pub.doi}`, authors);
+            }
+            break;
+          }
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        clearTimeout(timeoutId);
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    });
+
+    await runWithConcurrency(titleTasks, 2);
+  }
+
+  const finalList = applyCachedAuthors(pubs);
+  onUpdate(finalList);
+  return finalList;
 }
 
 // Session-level tracking of COMPLETE view support for Scopus API key (default false for developer keys)
@@ -579,6 +837,15 @@ export default function App() {
     // Execute with conservative concurrency limit of 3
     await runWithConcurrency(tasks, 3);
 
+    // Enrich all unique publications with full author lists
+    if (mergedPubs.size > 0) {
+      await enrichAllAuthors(
+        Array.from(mergedPubs.values()),
+        (updated) => setPublications(updated),
+        (status) => setActiveTaskName(status)
+      );
+    }
+
     setHasIncompleteResults(anyIncomplete);
     setIsProcessing(false);
     setActiveTaskName('');
@@ -602,6 +869,7 @@ export default function App() {
       'Scopus ID',
       'Title',
       'Authors',
+      '공동연구원',
       'Publication Date',
       'Journal',
       'DOI',
@@ -620,6 +888,7 @@ export default function App() {
       escapeCsv(p.scopusId || p.id),
       escapeCsv(p.title),
       escapeCsv(p.authors),
+      escapeCsv(findMatchingCoResearchers(p.authors).join(', ')),
       escapeCsv(p.date),
       escapeCsv(p.journal),
       escapeCsv(p.doi),
@@ -924,7 +1193,8 @@ export default function App() {
                       <tr>
                         <th className="p-3 font-semibold text-slate-600">출처</th>
                         <th className="p-3 font-semibold text-slate-600 max-w-[280px]">논문 제목</th>
-                        <th className="p-3 font-semibold text-slate-600 max-w-[200px]">저자</th>
+                        <th className="p-3 font-semibold text-slate-600 min-w-[200px]">저자</th>
+                        <th className="p-3 font-semibold text-slate-600 min-w-[140px] whitespace-nowrap">공동연구원</th>
                         <th className="p-3 font-semibold text-slate-600 whitespace-nowrap">발행일</th>
                         <th className="p-3 font-semibold text-slate-600 max-w-[180px]">학술지</th>
                         <th className="p-3 font-semibold text-slate-600">매칭 조건</th>
@@ -968,8 +1238,27 @@ export default function App() {
                           </td>
 
                           {/* Authors */}
-                          <td className="p-3 max-w-[200px] text-slate-600 truncate" title={pub.authors}>
+                          <td className="p-3 min-w-[200px] max-w-[320px] text-slate-600 whitespace-normal break-words leading-relaxed">
                             {pub.authors || <span className="text-slate-300">-</span>}
+                          </td>
+
+                          {/* Co-researchers (공동연구원) */}
+                          <td className="p-3 min-w-[140px] text-slate-800 whitespace-normal leading-relaxed">
+                            {(() => {
+                              const matched = findMatchingCoResearchers(pub.authors);
+                              if (matched.length === 0) {
+                                return <span className="text-slate-300">-</span>;
+                              }
+                              return (
+                                <div className="flex flex-col gap-0.5 font-medium text-blue-700">
+                                  {matched.map((name) => (
+                                    <span key={name} className="whitespace-nowrap">
+                                      {name}
+                                    </span>
+                                  ))}
+                                </div>
+                              );
+                            })()}
                           </td>
 
                           {/* Date */}
