@@ -13,6 +13,8 @@ app.use(express.json());
 app.get("/api/scopus", async (req, res) => {
   const rawKey = process.env.SCOPUS_API_KEY?.trim() || '';
   const apiKey = rawKey.replace(/^["']|["']$/g, '').trim();
+  const rawInstToken = process.env.SCOPUS_INSTTOKEN?.trim() || '';
+  const instToken = rawInstToken.replace(/^["']|["']$/g, '').trim();
   if (!apiKey) {
     return res.status(500).json({
       error: "SCOPUS_API_KEY secret is not configured. On Cloudflare Pages, set the SCOPUS_API_KEY environment secret.",
@@ -45,12 +47,16 @@ app.get("/api/scopus", async (req, res) => {
 
   try {
     async function executeFetch(targetUrl: string) {
+      const upstreamHeaders: Record<string, string> = {
+        "X-ELS-APIKey": apiKey,
+        "Accept": "application/json",
+        "User-Agent": "EPIC-Paper/1.0",
+      };
+      if (instToken) {
+        upstreamHeaders["X-ELS-Insttoken"] = instToken;
+      }
       return await fetch(targetUrl, {
-        headers: {
-          "X-ELS-APIKey": apiKey,
-          "Accept": "application/json",
-          "User-Agent": "EPIC-Paper/1.0",
-        },
+        headers: upstreamHeaders,
       });
     }
 

@@ -2,6 +2,7 @@
 
 interface Env {
   SCOPUS_API_KEY?: string;
+  SCOPUS_INSTTOKEN?: string;
 }
 
 export const onRequest: PagesFunction<Env> = async (context) => {
@@ -32,6 +33,8 @@ export const onRequest: PagesFunction<Env> = async (context) => {
   // 1. Verify Cloudflare Secret configuration
   const rawKey = env.SCOPUS_API_KEY?.trim() || '';
   const apiKey = rawKey.replace(/^["']|["']$/g, '').trim();
+  const rawInstToken = env.SCOPUS_INSTTOKEN?.trim() || '';
+  const instToken = rawInstToken.replace(/^["']|["']$/g, '').trim();
   if (!apiKey) {
     return new Response(
       JSON.stringify({
@@ -107,13 +110,17 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 15000);
       try {
+        const upstreamHeaders: Record<string, string> = {
+          'X-ELS-APIKey': apiKey,
+          'Accept': 'application/json',
+          'User-Agent': 'EPIC-Paper/1.0',
+        };
+        if (instToken) {
+          upstreamHeaders['X-ELS-Insttoken'] = instToken;
+        }
         return await fetch(targetUrl, {
           method: 'GET',
-          headers: {
-            'X-ELS-APIKey': apiKey,
-            'Accept': 'application/json',
-            'User-Agent': 'EPIC-Paper/1.0',
-          },
+          headers: upstreamHeaders,
           signal: controller.signal,
         });
       } finally {

@@ -449,7 +449,13 @@ async function fetchScopusPage(
         let errorDetail = response.statusText;
         try {
           const errJson: any = await response.json();
-          errorDetail = errJson?.error || errJson?.['service-error']?.status?.statusText || JSON.stringify(errJson);
+          const rawErr =
+            typeof errJson?.error === 'string'
+              ? errJson.error
+              : errJson?.error?.message ||
+                errJson?.['service-error']?.status?.statusText ||
+                JSON.stringify(errJson);
+          errorDetail = rawErr;
           if (errorDetail === 'System Error Occurred') {
             errorDetail = 'Elsevier Scopus 서버 일시적 장애 (System Error Occurred) - 잠시 후 다시 시도해 주세요.';
           }
