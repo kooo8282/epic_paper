@@ -87,13 +87,20 @@ const CO_RESEARCHERS: {
   tokenPatterns: RegExp[];
   surnamePattern: RegExp;
   givenPattern: RegExp;
+  adjacentPatterns?: [RegExp, RegExp][];
 }[] = [
   {
     name: 'Kyung Chun Kim',
     koreanName: '김경천',
-    tokenPatterns: [/\bkyung[\s-]*chun[\s-]+kim\b/, /\bkim[\s-]+kyung[\s-]*chun\b/],
+    tokenPatterns: [
+      /\bkyung[\s-]*chun[\s-]+kim\b/,
+      /\bkim[\s-]+kyung[\s-]*chun\b/,
+      /\bk\.?[\s-]+chun[\s-]+kim\b/,
+      /\bchun[\s-]+kim[\s-]+k\.?\b/,
+    ],
     surnamePattern: /^kim$/,
     givenPattern: /^kyung[\s-]*chun$/,
+    adjacentPatterns: [[/^chun[\s-]+kim$/, /^k\.?$/]],
   },
   {
     name: 'Eunseop Yeom',
@@ -161,6 +168,13 @@ const CO_RESEARCHERS: {
     surnamePattern: /^lee$/,
     givenPattern: /^jae[\s-]*seon$/,
   },
+  {
+    name: 'Wonsub Chung',
+    koreanName: '정원섭',
+    tokenPatterns: [/\bwon[\s-]*sub[\s-]+chung\b/, /\bchung[\s-]+won[\s-]*sub\b/],
+    surnamePattern: /^chung$/,
+    givenPattern: /^won[\s-]*sub$/,
+  },
 ];
 
 function matchCoResearchers(authors?: string) {
@@ -171,14 +185,17 @@ function matchCoResearchers(authors?: string) {
     .map((t) => t.trim())
     .filter(Boolean);
 
-  return CO_RESEARCHERS.filter(({ tokenPatterns, surnamePattern, givenPattern }) => {
+  return CO_RESEARCHERS.filter(({ tokenPatterns, surnamePattern, givenPattern, adjacentPatterns }) => {
     // Match within a single author entry (e.g. "Kyung Chun Kim", "Kyung-Chun Kim", "Kim Kyung Chun")
     if (tokens.some((token) => tokenPatterns.some((regex) => regex.test(token)))) {
       return true;
     }
-    // Match "Surname, Given" split across adjacent comma-separated tokens
+    // Match "Surname, Given" or custom adjacent comma-separated tokens (e.g. "Chun Kim, K")
     for (let i = 0; i < tokens.length - 1; i++) {
       if (surnamePattern.test(tokens[i]) && givenPattern.test(tokens[i + 1])) {
+        return true;
+      }
+      if (adjacentPatterns?.some(([first, second]) => first.test(tokens[i]) && second.test(tokens[i + 1]))) {
         return true;
       }
     }
@@ -269,7 +286,11 @@ async function enrichAllAuthors(
         const cached = fullAuthorsCache.get(`doi:${pub.doi}`);
         if (cached) return { ...pub, authors: cached };
       }
-      const normTitle = normalizeTitle(pub.title);
+      const trimmedTitle = (pub.title || '').trim();
+      if (!trimmedTitle || trimmedTitle.toLowerCase() === 'untitled document') {
+        return pub;
+      }
+      const normTitle = normalizeTitle(trimmedTitle);
       if (normTitle.length >= 8) {
         const cachedByTitle = fullAuthorsCache.get(`title:${normTitle}|${pub.publicationYear || ''}`);
         if (cachedByTitle) return { ...pub, authors: cachedByTitle };
@@ -339,8 +360,11 @@ async function enrichAllAuthors(
 
   // 4. For papers still missing full authors (no DOI or not matched by DOI), try exact title + year match
   const remaining = pubs.filter((pub) => {
+    if (!normalizeScopusId(pub.scopusId)) return false;
     if (pub.doi && fullAuthorsCache.has(`doi:${pub.doi}`)) return false;
-    const normTitle = normalizeTitle(pub.title);
+    const trimmedTitle = (pub.title || '').trim();
+    if (!trimmedTitle || trimmedTitle.toLowerCase() === 'untitled document') return false;
+    const normTitle = normalizeTitle(trimmedTitle);
     if (normTitle.length < 8) return false;
     const titleKey = `title:${normTitle}|${pub.publicationYear || ''}`;
     return !fullAuthorsCache.has(titleKey);
@@ -533,7 +557,8 @@ async function fetchAllResultsForQuery(
       isFirst = false;
     }
 
-    const entries = data['search-results']?.entry || [];
+    const rawEntries = data['search-results']?.entry || [];
+    const entries = rawEntries.filter((e: any) => e && !e.error);
     if (entries.length === 0) break;
 
     allEntries = allEntries.concat(entries);
@@ -615,7 +640,7 @@ export default function App() {
   const [publications, setPublications] = useState<Publication[]>([]);
 
   // Filter state
-  const [sourceFilter, setSourceFilter] = useState<'All' | 'Both' | 'Funding' | 'Author'>('All');
+  const [sourceFilter, setSourceFilter] = useState<'All' | 'Both' | 'Funding' | 'Author' | 'Excluded'>('All');
 
   // Normalized set of excluded Scopus IDs
   const excludedIdSet = useMemo(() => {
@@ -627,17 +652,42 @@ export default function App() {
     );
   }, [excludedScopusIds]);
 
-  // Publications excluding manually excluded Scopus IDs
-  const activePublications = useMemo(() => {
-    if (excludedIdSet.size === 0) return publications;
-    return publications.filter((p) => {
-      const normScopusId = normalizeScopusId(p.scopusId);
-      const normId = normalizeScopusId(p.id);
-      return !excludedIdSet.has(normScopusId) && !excludedIdSet.has(normId);
-    });
-  }, [publications, excludedIdSet]);
+  // Determine exclusion reasons (missing Scopus ID, Untitled Document, or manually excluded Scopus ID)
+  const getExclusionReasons = useCallback(
+    (pub: Publication): string[] => {
+      const reasons: string[] = [];
+      const normScopusId = normalizeScopusId(pub.scopusId);
+      const normId = normalizeScopusId(pub.id);
+      if (!normScopusId) {
+        reasons.push('Scopus ID 없음');
+      }
+      const trimmedTitle = (pub.title || '').trim();
+      if (!trimmedTitle || trimmedTitle.toLowerCase() === 'untitled document') {
+        reasons.push('제목 없음');
+      }
+      if ((normScopusId && excludedIdSet.has(normScopusId)) || (normId && excludedIdSet.has(normId))) {
+        reasons.push('수동 제외');
+      }
+      return reasons;
+    },
+    [excludedIdSet]
+  );
 
-  const excludedCount = publications.length - activePublications.length;
+  // Split publications into active results and excluded items
+  const { activePublications, excludedPublications } = useMemo(() => {
+    const active: Publication[] = [];
+    const excluded: Publication[] = [];
+    for (const pub of publications) {
+      if (getExclusionReasons(pub).length > 0) {
+        excluded.push(pub);
+      } else {
+        active.push(pub);
+      }
+    }
+    return { activePublications: active, excludedPublications: excluded };
+  }, [publications, getExclusionReasons]);
+
+  const excludedCount = excludedPublications.length;
 
   // Summary counts
   const summaryCounts = useMemo(() => {
@@ -656,14 +706,16 @@ export default function App() {
       both,
       fundingOnly,
       authorOnly,
+      excluded: excludedPublications.length,
     };
-  }, [activePublications]);
+  }, [activePublications, excludedPublications.length]);
 
   // Filtered publications for table view
   const filteredPublications = useMemo(() => {
+    if (sourceFilter === 'Excluded') return excludedPublications;
     if (sourceFilter === 'All') return activePublications;
     return activePublications.filter((p) => p.searchSource === sourceFilter);
-  }, [activePublications, sourceFilter]);
+  }, [activePublications, excludedPublications, sourceFilter]);
 
   // Perform search across all unique funding numbers and author IDs
   const executeSearch = async () => {
@@ -1176,7 +1228,7 @@ export default function App() {
           <div className="lg:col-span-8 space-y-4">
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 flex flex-col h-[750px]">
               {/* Summary Cards Header */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 mb-4">
                 <button
                   onClick={() => setSourceFilter('All')}
                   className={`p-3 rounded-xl border text-left transition-all ${
@@ -1224,6 +1276,18 @@ export default function App() {
                   <div className="text-xs text-amber-600 font-medium">Author only (저자)</div>
                   <div className="text-xl font-bold text-amber-700 mt-0.5">{summaryCounts.authorOnly.toLocaleString()}</div>
                 </button>
+
+                <button
+                  onClick={() => setSourceFilter('Excluded')}
+                  className={`p-3 rounded-xl border text-left transition-all ${
+                    sourceFilter === 'Excluded'
+                      ? 'border-rose-600 bg-rose-50/50 ring-2 ring-rose-500/20'
+                      : 'border-slate-200 hover:border-slate-300 bg-white'
+                  }`}
+                >
+                  <div className="text-xs text-rose-600 font-medium">제외됨 (확인용)</div>
+                  <div className="text-xl font-bold text-rose-700 mt-0.5">{summaryCounts.excluded.toLocaleString()}</div>
+                </button>
               </div>
 
               {/* Table Toolbar */}
@@ -1232,11 +1296,15 @@ export default function App() {
                   <Filter className="w-3.5 h-3.5" />
                   <span>필터:</span>
                   <span className="font-semibold text-slate-800">
-                    {sourceFilter === 'All' ? '전체 보기' : sourceFilter}
+                    {sourceFilter === 'All' ? '전체 보기' : sourceFilter === 'Excluded' ? '제외됨 (확인용)' : sourceFilter}
                   </span>
                   <span className="text-slate-400">({filteredPublications.length}건 표시)</span>
-                  {excludedCount > 0 && (
-                    <span className="text-rose-600 font-medium">· {excludedCount}건 제외됨</span>
+                  {sourceFilter === 'Excluded' ? (
+                    <span className="text-rose-600 font-medium">· CSV 내보내기에는 포함되지 않음</span>
+                  ) : (
+                    excludedCount > 0 && (
+                      <span className="text-rose-600 font-medium">· {excludedCount}건 제외됨</span>
+                    )
                   )}
                 </div>
 
@@ -1261,13 +1329,15 @@ export default function App() {
                       {isProcessing ? 'Scopus에서 논문을 검색하고 있습니다...' : 'Funding Number 또는 Author ID를 입력 후 검색하세요.'}
                     </p>
                   </div>
-                ) : activePublications.length === 0 ? (
-                  <div className="h-full flex flex-col items-center justify-center text-slate-400 space-y-2">
-                    <p className="text-sm">제외된 논문을 제외하고 표시할 논문이 없습니다.</p>
-                  </div>
                 ) : filteredPublications.length === 0 ? (
                   <div className="h-full flex flex-col items-center justify-center text-slate-400 space-y-2">
-                    <p className="text-sm">선택한 필터({sourceFilter})에 해당하는 논문이 없습니다.</p>
+                    <p className="text-sm">
+                      {sourceFilter === 'Excluded'
+                        ? '제외된 논문이 없습니다.'
+                        : activePublications.length === 0
+                          ? '제외된 논문을 제외하고 표시할 논문이 없습니다.'
+                          : `선택한 필터(${sourceFilter})에 해당하는 논문이 없습니다.`}
+                    </p>
                   </div>
                 ) : (
                   <table className="w-full text-left border-collapse text-xs">
@@ -1289,21 +1359,28 @@ export default function App() {
                         <tr key={pub.id || idx} className="hover:bg-slate-50/80 transition-colors">
                           {/* Search Source Badge */}
                           <td className="p-3 whitespace-nowrap">
-                            {pub.searchSource === 'Both' && (
-                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                Both
-                              </span>
-                            )}
-                            {pub.searchSource === 'Funding' && (
-                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                                Funding
-                              </span>
-                            )}
-                            {pub.searchSource === 'Author' && (
-                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
-                                Author
-                              </span>
-                            )}
+                            <div className="flex flex-col items-start gap-1">
+                              {pub.searchSource === 'Both' && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                  Both
+                                </span>
+                              )}
+                              {pub.searchSource === 'Funding' && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                  Funding
+                                </span>
+                              )}
+                              {pub.searchSource === 'Author' && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                                  Author
+                                </span>
+                              )}
+                              {sourceFilter === 'Excluded' && (
+                                <span className="text-[10px] font-medium text-rose-600">
+                                  {getExclusionReasons(pub).join(', ')}
+                                </span>
+                              )}
+                            </div>
                           </td>
 
                           {/* Scopus ID */}
