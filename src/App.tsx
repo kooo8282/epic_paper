@@ -83,54 +83,63 @@ export function extractYear(dateStr?: string): number | undefined {
 // Target co-researchers (공동연구원) with flexible hyphen/space/order name matching
 const CO_RESEARCHERS: {
   name: string;
+  koreanName: string;
   tokenPatterns: RegExp[];
   surnamePattern: RegExp;
   givenPattern: RegExp;
 }[] = [
   {
     name: 'Kyung Chun Kim',
+    koreanName: '김경천',
     tokenPatterns: [/\bkyung[\s-]*chun[\s-]+kim\b/, /\bkim[\s-]+kyung[\s-]*chun\b/],
     surnamePattern: /^kim$/,
     givenPattern: /^kyung[\s-]*chun$/,
   },
   {
     name: 'Eunseop Yeom',
+    koreanName: '염은섭',
     tokenPatterns: [/\beun[\s-]*seop[\s-]+yeom\b/, /\byeom[\s-]+eun[\s-]*seop\b/],
     surnamePattern: /^yeom$/,
     givenPattern: /^eun[\s-]*seop$/,
   },
   {
     name: 'Cheolhyeon Kwon',
+    koreanName: '권철현',
     tokenPatterns: [/\bcheol[\s-]*hyeon[\s-]+kwon\b/, /\bkwon[\s-]+cheol[\s-]*hyeon\b/],
     surnamePattern: /^kwon$/,
     givenPattern: /^cheol[\s-]*hyeon$/,
   },
   {
     name: 'Yoojeong Noh',
+    koreanName: '노유정',
     tokenPatterns: [/\byoo[\s-]*jeong[\s-]+noh\b/, /\bnoh[\s-]+yoo[\s-]*jeong\b/],
     surnamePattern: /^noh$/,
     givenPattern: /^yoo[\s-]*jeong$/,
   },
   {
     name: 'Chung-Hwan Jeon',
+    koreanName: '전충환',
     tokenPatterns: [/\bchung[\s-]*hwan[\s-]+jeon\b/, /\bjeon[\s-]+chung[\s-]*hwan\b/],
     surnamePattern: /^jeon$/,
     givenPattern: /^chung[\s-]*hwan$/,
   },
   {
     name: 'Sechul Oh',
+    koreanName: '오세철',
     tokenPatterns: [/\bse[\s-]*chul[\s-]+oh\b/, /\boh[\s-]+se[\s-]*chul\b/],
     surnamePattern: /^oh$/,
     givenPattern: /^se[\s-]*chul$/,
   },
   {
     name: 'Ji Hwan Jeong',
+    koreanName: '정지환',
     tokenPatterns: [/\bji[\s-]*hwan[\s-]+jeong\b/, /\bjeong[\s-]+ji[\s-]*hwan\b/],
     surnamePattern: /^jeong$/,
     givenPattern: /^ji[\s-]*hwan$/,
   },
   {
     name: 'Oi Lun Li',
+    koreanName: '리오이룬',
     tokenPatterns: [
       /\boi[\s-]*lun[\s-]+(?:[a-z.]+[\s-]+)?li\b/,
       /\bli[\s-]+(?:[a-z.]+[\s-]+)?oi[\s-]*lun\b/,
@@ -140,19 +149,21 @@ const CO_RESEARCHERS: {
   },
   {
     name: 'Seungho Kim',
+    koreanName: '김승호',
     tokenPatterns: [/\bseung[\s-]*ho[\s-]+kim\b/, /\bkim[\s-]+seung[\s-]*ho\b/],
     surnamePattern: /^kim$/,
     givenPattern: /^seung[\s-]*ho$/,
   },
   {
     name: 'Jaeseon Lee',
+    koreanName: '이재선',
     tokenPatterns: [/\bjae[\s-]*seon[\s-]+lee\b/, /\blee[\s-]+jae[\s-]*seon\b/],
     surnamePattern: /^lee$/,
     givenPattern: /^jae[\s-]*seon$/,
   },
 ];
 
-export function findMatchingCoResearchers(authors?: string): string[] {
+function matchCoResearchers(authors?: string) {
   if (!authors) return [];
   const normalized = authors.toLowerCase().replace(/[\u2010-\u2015\u2212]/g, '-');
   const tokens = normalized
@@ -172,7 +183,15 @@ export function findMatchingCoResearchers(authors?: string): string[] {
       }
     }
     return false;
-  }).map(({ name }) => name);
+  });
+}
+
+export function findMatchingCoResearchers(authors?: string): string[] {
+  return matchCoResearchers(authors).map(({ name }) => name);
+}
+
+export function findMatchingCoResearchersKorean(authors?: string): string[] {
+  return matchCoResearchers(authors).map(({ koreanName }) => koreanName);
 }
 
 // In-memory cache for search responses during session
@@ -581,6 +600,7 @@ export default function App() {
   // Input states
   const [fundingNumber, setFundingNumber] = useState(() => localStorage.getItem('savedFundingNumber') || '');
   const [authorId, setAuthorId] = useState(() => localStorage.getItem('savedAuthorId') || '');
+  const [excludedScopusIds, setExcludedScopusIds] = useState(() => localStorage.getItem('savedExcludedScopusIds') || '');
   const [startMonth, setStartMonth] = useState('');
   const [endMonth, setEndMonth] = useState('');
 
@@ -597,31 +617,53 @@ export default function App() {
   // Filter state
   const [sourceFilter, setSourceFilter] = useState<'All' | 'Both' | 'Funding' | 'Author'>('All');
 
+  // Normalized set of excluded Scopus IDs
+  const excludedIdSet = useMemo(() => {
+    return new Set(
+      excludedScopusIds
+        .split(/[\n,;\s]+/)
+        .map((id) => normalizeScopusId(id))
+        .filter(Boolean)
+    );
+  }, [excludedScopusIds]);
+
+  // Publications excluding manually excluded Scopus IDs
+  const activePublications = useMemo(() => {
+    if (excludedIdSet.size === 0) return publications;
+    return publications.filter((p) => {
+      const normScopusId = normalizeScopusId(p.scopusId);
+      const normId = normalizeScopusId(p.id);
+      return !excludedIdSet.has(normScopusId) && !excludedIdSet.has(normId);
+    });
+  }, [publications, excludedIdSet]);
+
+  const excludedCount = publications.length - activePublications.length;
+
   // Summary counts
   const summaryCounts = useMemo(() => {
     let both = 0;
     let fundingOnly = 0;
     let authorOnly = 0;
 
-    for (const pub of publications) {
+    for (const pub of activePublications) {
       if (pub.searchSource === 'Both') both++;
       else if (pub.searchSource === 'Funding') fundingOnly++;
       else if (pub.searchSource === 'Author') authorOnly++;
     }
 
     return {
-      total: publications.length,
+      total: activePublications.length,
       both,
       fundingOnly,
       authorOnly,
     };
-  }, [publications]);
+  }, [activePublications]);
 
   // Filtered publications for table view
   const filteredPublications = useMemo(() => {
-    if (sourceFilter === 'All') return publications;
-    return publications.filter((p) => p.searchSource === sourceFilter);
-  }, [publications, sourceFilter]);
+    if (sourceFilter === 'All') return activePublications;
+    return activePublications.filter((p) => p.searchSource === sourceFilter);
+  }, [activePublications, sourceFilter]);
 
   // Perform search across all unique funding numbers and author IDs
   const executeSearch = async () => {
@@ -859,7 +901,7 @@ export default function App() {
 
   // CSV Export
   const exportCSV = useCallback(() => {
-    if (publications.length === 0) return;
+    if (activePublications.length === 0) return;
 
     // Ordered columns per requirement:
     // 1. Scopus ID
@@ -876,6 +918,7 @@ export default function App() {
       'Title',
       'Authors',
       '공동연구원',
+      '공동연구원(한글)',
       'Publication Date',
       'Journal',
       'DOI',
@@ -890,11 +933,12 @@ export default function App() {
       return `"${str}"`;
     };
 
-    const csvRows = publications.map((p) => [
+    const csvRows = activePublications.map((p) => [
       escapeCsv(p.scopusId || p.id),
       escapeCsv(p.title),
       escapeCsv(p.authors),
       escapeCsv(findMatchingCoResearchers(p.authors).join(', ')),
+      escapeCsv(findMatchingCoResearchersKorean(p.authors).join(', ')),
       escapeCsv(p.date),
       escapeCsv(p.journal),
       escapeCsv(p.doi),
@@ -916,11 +960,13 @@ export default function App() {
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
-  }, [publications]);
+  }, [activePublications]);
 
   const clearAll = () => {
     setFundingNumber('');
     setAuthorId('');
+    setExcludedScopusIds('');
+    localStorage.removeItem('savedExcludedScopusIds');
     setStartMonth('');
     setEndMonth('');
     setPublications([]);
@@ -989,6 +1035,29 @@ export default function App() {
                 />
               </div>
 
+              {/* Excluded Scopus IDs */}
+              <div>
+                <div className="flex justify-between items-center mb-1.5">
+                  <label htmlFor="exclude-scopus-input" className="text-xs font-semibold text-slate-700 uppercase tracking-wider">
+                    제외할 Scopus ID (선택)
+                  </label>
+                  <span className="text-xs font-medium text-slate-400 bg-slate-100 px-2 py-0.5 rounded-full">
+                    {excludedIdSet.size}개
+                  </span>
+                </div>
+                <textarea
+                  id="exclude-scopus-input"
+                  value={excludedScopusIds}
+                  onChange={(e) => {
+                    setExcludedScopusIds(e.target.value);
+                    localStorage.setItem('savedExcludedScopusIds', e.target.value);
+                  }}
+                  placeholder="예: 85218270831 (줄바꿈, 쉼표 또는 공백 구분)"
+                  className="w-full resize-none h-[90px] rounded-xl border border-slate-200 p-3 text-sm font-mono focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all placeholder:text-slate-400 placeholder:font-sans"
+                  disabled={isProcessing}
+                />
+              </div>
+
               {/* Date Filters */}
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -1040,7 +1109,7 @@ export default function App() {
                 </button>
                 <button
                   onClick={clearAll}
-                  disabled={isProcessing || (!fundingNumber && !authorId && publications.length === 0)}
+                  disabled={isProcessing || (!fundingNumber && !authorId && !excludedScopusIds && publications.length === 0)}
                   className="bg-slate-100 hover:bg-slate-200 text-slate-700 p-3 rounded-xl transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                   title="모두 초기화"
                 >
@@ -1166,16 +1235,19 @@ export default function App() {
                     {sourceFilter === 'All' ? '전체 보기' : sourceFilter}
                   </span>
                   <span className="text-slate-400">({filteredPublications.length}건 표시)</span>
+                  {excludedCount > 0 && (
+                    <span className="text-rose-600 font-medium">· {excludedCount}건 제외됨</span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
                   <button
                     onClick={exportCSV}
-                    disabled={publications.length === 0 || isProcessing}
+                    disabled={activePublications.length === 0 || isProcessing}
                     className="text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white px-3.5 py-2 rounded-xl flex items-center gap-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed shadow-sm"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    CSV 내보내기 ({publications.length})
+                    CSV 내보내기 ({activePublications.length})
                   </button>
                 </div>
               </div>
@@ -1189,6 +1261,10 @@ export default function App() {
                       {isProcessing ? 'Scopus에서 논문을 검색하고 있습니다...' : 'Funding Number 또는 Author ID를 입력 후 검색하세요.'}
                     </p>
                   </div>
+                ) : activePublications.length === 0 ? (
+                  <div className="h-full flex flex-col items-center justify-center text-slate-400 space-y-2">
+                    <p className="text-sm">제외된 논문을 제외하고 표시할 논문이 없습니다.</p>
+                  </div>
                 ) : filteredPublications.length === 0 ? (
                   <div className="h-full flex flex-col items-center justify-center text-slate-400 space-y-2">
                     <p className="text-sm">선택한 필터({sourceFilter})에 해당하는 논문이 없습니다.</p>
@@ -1198,9 +1274,11 @@ export default function App() {
                     <thead className="bg-slate-50 sticky top-0 z-10 border-b border-slate-200">
                       <tr>
                         <th className="p-3 font-semibold text-slate-600">출처</th>
+                        <th className="p-3 font-semibold text-slate-600 whitespace-nowrap">Scopus ID</th>
                         <th className="p-3 font-semibold text-slate-600 max-w-[280px]">논문 제목</th>
                         <th className="p-3 font-semibold text-slate-600 min-w-[200px]">저자</th>
                         <th className="p-3 font-semibold text-slate-600 min-w-[140px] whitespace-nowrap">공동연구원</th>
+                        <th className="p-3 font-semibold text-slate-600 min-w-[110px] whitespace-nowrap">공동연구원(한글)</th>
                         <th className="p-3 font-semibold text-slate-600 whitespace-nowrap">발행일</th>
                         <th className="p-3 font-semibold text-slate-600 max-w-[180px]">학술지</th>
                         <th className="p-3 font-semibold text-slate-600">매칭 조건</th>
@@ -1226,6 +1304,11 @@ export default function App() {
                                 Author
                               </span>
                             )}
+                          </td>
+
+                          {/* Scopus ID */}
+                          <td className="p-3 whitespace-nowrap font-mono text-[11px] text-slate-600 select-all">
+                            {pub.scopusId || <span className="text-slate-300">-</span>}
                           </td>
 
                           {/* Title & DOI */}
@@ -1258,6 +1341,25 @@ export default function App() {
                               return (
                                 <div className="flex flex-col gap-0.5 font-medium text-blue-700">
                                   {matched.map((name) => (
+                                    <span key={name} className="whitespace-nowrap">
+                                      {name}
+                                    </span>
+                                  ))}
+                                </div>
+                              );
+                            })()}
+                          </td>
+
+                          {/* Co-researchers Korean (공동연구원(한글)) */}
+                          <td className="p-3 min-w-[110px] text-slate-800 whitespace-normal leading-relaxed">
+                            {(() => {
+                              const matchedKr = findMatchingCoResearchersKorean(pub.authors);
+                              if (matchedKr.length === 0) {
+                                return <span className="text-slate-300">-</span>;
+                              }
+                              return (
+                                <div className="flex flex-col gap-0.5 font-medium text-slate-800">
+                                  {matchedKr.map((name) => (
                                     <span key={name} className="whitespace-nowrap">
                                       {name}
                                     </span>
