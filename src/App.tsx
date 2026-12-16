@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useMemo } from 'react';
 import { Search, Download, Trash2, FileText, CheckCircle2, XCircle, Loader2, AlertCircle, Filter, Calendar } from 'lucide-react';
 
-export type SearchSourceType = 'Both' | 'Funding' | 'Author';
+export type SearchSourceType = 'Both' | 'Funding' | 'Author' | 'Manual';
 
 export interface Publication {
   id: string; // Scopus EID or ID
@@ -15,6 +15,7 @@ export interface Publication {
   searchSource: SearchSourceType;
   matchedFundingNumbers: string[];
   matchedAuthorIds: string[];
+  matchedManualDois: string[];
   publicationYear?: number;
   status: 'success' | 'error' | 'not_found';
   errorMsg?: string;
@@ -23,7 +24,7 @@ export interface Publication {
 
 export interface SearchTaskResult {
   condition: string;
-  type: 'funding' | 'author';
+  type: 'funding' | 'author' | 'doi';
   success: boolean;
   totalFound: number;
   retrievedCount: number;
@@ -585,10 +586,40 @@ async function fetchAllResultsForQuery(
   };
 }
 
+// Fallback lookup via OpenAlex when a manually added DOI is not found in Scopus
+async function fetchOpenAlexEntryByDoi(doi: string): Promise<any | null> {
+  const url = `https://api.openalex.org/works/https://doi.org/${encodeURIComponent(doi)}`;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return null;
+    const work: any = await res.json();
+    const normDoi = normalizeDoi(work?.doi) || doi;
+    const authors = extractOpenAlexAuthors(work?.authorships);
+    if (normDoi && authors) {
+      fullAuthorsCache.set(`doi:${normDoi}`, authors);
+    }
+    return {
+      'dc:identifier': '',
+      'prism:doi': normDoi,
+      'dc:title': work?.title || '',
+      'prism:coverDate': work?.publication_date || (work?.publication_year ? String(work.publication_year) : ''),
+      'prism:publicationName': work?.primary_location?.source?.display_name || '',
+      'dc:creator': authors,
+      'prism:issn': work?.primary_location?.source?.issn_l || '',
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 // Convert Scopus entry object to intermediate publication data
-function parseScopusEntry(entry: any, conditionValue: string, conditionType: 'funding' | 'author') {
+function parseScopusEntry(entry: any, conditionValue: string, conditionType: 'funding' | 'author' | 'doi') {
   const scopusId = normalizeScopusId(entry['dc:identifier'] || entry['eid'] || '');
-  const doi = normalizeDoi(entry['prism:doi'] || '');
+  const doi = normalizeDoi(entry['prism:doi'] || (conditionType === 'doi' ? conditionValue : ''));
   const title = cleanText(entry['dc:title'] || 'Untitled Document');
   const date = entry['prism:coverDate'] || '';
   const journal = cleanText(entry['prism:publicationName'] || '');
@@ -618,6 +649,7 @@ function parseScopusEntry(entry: any, conditionValue: string, conditionType: 'fu
     issns,
     matchedFunding: conditionType === 'funding' ? [conditionValue] : [],
     matchedAuthor: conditionType === 'author' ? [conditionValue] : [],
+    matchedManualDoi: conditionType === 'doi' ? [conditionValue] : [],
   };
 }
 
@@ -626,6 +658,7 @@ export default function App() {
   const [fundingNumber, setFundingNumber] = useState(() => localStorage.getItem('savedFundingNumber') || '');
   const [authorId, setAuthorId] = useState(() => localStorage.getItem('savedAuthorId') || '');
   const [excludedScopusIds, setExcludedScopusIds] = useState(() => localStorage.getItem('savedExcludedScopusIds') || '');
+  const [manualDois, setManualDois] = useState(() => localStorage.getItem('savedManualDois') || '');
   const [startMonth, setStartMonth] = useState('');
   const [endMonth, setEndMonth] = useState('');
 
@@ -652,13 +685,26 @@ export default function App() {
     );
   }, [excludedScopusIds]);
 
+  // Normalized list of manually added DOIs
+  const manualDoiList = useMemo(() => {
+    return Array.from(
+      new Set(
+        manualDois
+          .split(/[\n,;\s]+/)
+          .map((d) => normalizeDoi(d))
+          .filter(Boolean)
+      )
+    );
+  }, [manualDois]);
+
   // Determine exclusion reasons (missing Scopus ID, Untitled Document, or manually excluded Scopus ID)
   const getExclusionReasons = useCallback(
     (pub: Publication): string[] => {
       const reasons: string[] = [];
       const normScopusId = normalizeScopusId(pub.scopusId);
       const normId = normalizeScopusId(pub.id);
-      if (!normScopusId) {
+      const isManuallyAddedDoi = (pub.matchedManualDois?.length || 0) > 0;
+      if (!normScopusId && !isManuallyAddedDoi) {
         reasons.push('Scopus ID 없음');
       }
       const trimmedTitle = (pub.title || '').trim();
@@ -717,7 +763,7 @@ export default function App() {
     return activePublications.filter((p) => p.searchSource === sourceFilter);
   }, [activePublications, excludedPublications, sourceFilter]);
 
-  // Perform search across all unique funding numbers and author IDs
+  // Perform search across all unique funding numbers, author IDs, and manual DOIs
   const executeSearch = async () => {
     // 1. Normalize and deduplicate search inputs
     const fNums: string[] = Array.from(
@@ -736,11 +782,13 @@ export default function App() {
           .filter(Boolean)
       )
     );
+    const mDois: string[] = manualDoiList;
 
-    if (fNums.length === 0 && aIds.length === 0) return;
+    if (fNums.length === 0 && aIds.length === 0 && mDois.length === 0) return;
 
     localStorage.setItem('savedFundingNumber', fundingNumber.trim());
     localStorage.setItem('savedAuthorId', authorId.trim());
+    localStorage.setItem('savedManualDois', manualDois.trim());
 
     setIsProcessing(true);
     setPublications([]);
@@ -751,13 +799,13 @@ export default function App() {
     interface QuerySpec {
       id: string;
       value: string;
-      type: 'funding' | 'author';
+      type: 'funding' | 'author' | 'doi';
       queryString: string;
     }
 
     const querySpecs: QuerySpec[] = [];
 
-    // Date range clause
+    // Date range clause (applies to funding & author queries; bypassed for explicitly added DOIs)
     let dateClause = '';
     if (startMonth.trim() || endMonth.trim()) {
       const sYear = startMonth ? startMonth.split('-')[0] : '1950';
@@ -783,6 +831,15 @@ export default function App() {
       });
     }
 
+    for (const doi of mDois) {
+      querySpecs.push({
+        id: `DOI:${doi}`,
+        value: doi,
+        type: 'doi',
+        queryString: `DOI("${doi}")`,
+      });
+    }
+
     setProgress({ completed: 0, total: querySpecs.length });
 
     // Indexed map for fast O(1) deduplication & incremental merge
@@ -794,7 +851,7 @@ export default function App() {
     let anyIncomplete = false;
 
     // Helper to merge a newly retrieved entry into mergedPubs
-    const mergeEntry = (rawEntry: any, conditionValue: string, conditionType: 'funding' | 'author') => {
+    const mergeEntry = (rawEntry: any, conditionValue: string, conditionType: 'funding' | 'author' | 'doi') => {
       const parsed = parseScopusEntry(rawEntry, conditionValue, conditionType);
       const cleanDoi = parsed.doi;
       const cleanScopusId = parsed.scopusId;
@@ -819,12 +876,15 @@ export default function App() {
         // Merge sources & matched search conditions
         const fundingSet = new Set([...existing.matchedFundingNumbers, ...parsed.matchedFunding]);
         const authorSet = new Set([...existing.matchedAuthorIds, ...parsed.matchedAuthor]);
+        const manualDoiSet = new Set([...(existing.matchedManualDois || []), ...parsed.matchedManualDoi]);
 
         const hasFunding = fundingSet.size > 0;
         const hasAuthor = authorSet.size > 0;
-        const newSource: SearchSourceType = hasFunding && hasAuthor ? 'Both' : hasFunding ? 'Funding' : 'Author';
+        const newSource: SearchSourceType =
+          hasFunding && hasAuthor ? 'Both' : hasFunding ? 'Funding' : hasAuthor ? 'Author' : 'Manual';
 
         // Keep most complete metadata (never overwrite valid info with empty/unknown)
+        const bestScopusId = cleanScopusId && !existing.scopusId ? cleanScopusId : existing.scopusId;
         const bestTitle =
           parsed.title && parsed.title !== 'Untitled Document' && (!existing.title || existing.title === 'Untitled Document')
             ? parsed.title
@@ -838,6 +898,7 @@ export default function App() {
 
         mergedPubs.set(matchedPrimaryId, {
           ...existing,
+          scopusId: bestScopusId,
           title: bestTitle,
           authors: bestAuthors,
           journal: bestJournal,
@@ -847,6 +908,7 @@ export default function App() {
           searchSource: newSource,
           matchedFundingNumbers: Array.from(fundingSet),
           matchedAuthorIds: Array.from(authorSet),
+          matchedManualDois: Array.from(manualDoiSet),
         });
 
         // Register any new keys pointing to this record
@@ -856,7 +918,8 @@ export default function App() {
       } else {
         // Create new record
         const primaryId = cleanScopusId ? `SCOPUS_ID:${cleanScopusId}` : cleanDoi ? `DOI:${cleanDoi}` : `PUB_${mergedPubs.size + 1}`;
-        const initialSource: SearchSourceType = conditionType === 'funding' ? 'Funding' : 'Author';
+        const initialSource: SearchSourceType =
+          conditionType === 'funding' ? 'Funding' : conditionType === 'author' ? 'Author' : 'Manual';
 
         const newRecord: Publication = {
           id: primaryId,
@@ -870,6 +933,7 @@ export default function App() {
           searchSource: initialSource,
           matchedFundingNumbers: parsed.matchedFunding,
           matchedAuthorIds: parsed.matchedAuthor,
+          matchedManualDois: parsed.matchedManualDoi,
           publicationYear: year,
           status: 'success',
         };
@@ -885,14 +949,24 @@ export default function App() {
 
     // Construct concurrency tasks
     const tasks = querySpecs.map((spec) => async () => {
-      setActiveTaskName(`${spec.type === 'funding' ? 'Funding Number' : 'Author ID'}: ${spec.value}`);
+      const taskLabel = spec.type === 'funding' ? 'Funding Number' : spec.type === 'author' ? 'Author ID' : 'DOI';
+      setActiveTaskName(`${taskLabel}: ${spec.value}`);
       try {
         const result = await fetchAllResultsForQuery(spec.queryString);
         if (result.incomplete) anyIncomplete = true;
 
-        // Apply month range filter locally if specified
         let filteredEntries = result.entries;
-        if (startMonth || endMonth) {
+
+        if (spec.type === 'doi') {
+          // If Scopus has no record for this manually added DOI, fall back to OpenAlex
+          if (filteredEntries.length === 0) {
+            const fallbackEntry = await fetchOpenAlexEntryByDoi(spec.value);
+            if (fallbackEntry) {
+              filteredEntries = [fallbackEntry];
+            }
+          }
+        } else if (startMonth || endMonth) {
+          // Apply month range filter locally for Funding/Author searches
           const sMonthStr = startMonth || '1900-01';
           const eMonthStr = endMonth || '2999-12';
           filteredEntries = result.entries.filter((entry: any) => {
@@ -912,11 +986,27 @@ export default function App() {
           condition: spec.value,
           type: spec.type,
           success: true,
-          totalFound: result.totalResults,
+          totalFound: Math.max(result.totalResults, filteredEntries.length),
           retrievedCount: filteredEntries.length,
           incomplete: result.incomplete,
         });
       } catch (err: any) {
+        if (spec.type === 'doi') {
+          // Attempt OpenAlex fallback even if Scopus lookup failed
+          const fallbackEntry = await fetchOpenAlexEntryByDoi(spec.value);
+          if (fallbackEntry) {
+            mergeEntry(fallbackEntry, spec.value, spec.type);
+            taskResults.push({
+              condition: spec.value,
+              type: spec.type,
+              success: true,
+              totalFound: 1,
+              retrievedCount: 1,
+              incomplete: false,
+            });
+            return;
+          }
+        }
         taskResults.push({
           condition: spec.value,
           type: spec.type,
@@ -1019,6 +1109,8 @@ export default function App() {
     setAuthorId('');
     setExcludedScopusIds('');
     localStorage.removeItem('savedExcludedScopusIds');
+    setManualDois('');
+    localStorage.removeItem('savedManualDois');
     setStartMonth('');
     setEndMonth('');
     setPublications([]);
@@ -1110,6 +1202,29 @@ export default function App() {
                 />
               </div>
 
+              {/* Manual DOIs to Add */}
+              <div>
+                <div className="flex justify-between items-center mb-1.5">
+                  <label htmlFor="manual-doi-input" className="text-xs font-semibold text-slate-700 uppercase tracking-wider">
+                    추가할 DOI (선택)
+                  </label>
+                  <span className="text-xs font-medium text-slate-400 bg-slate-100 px-2 py-0.5 rounded-full">
+                    {manualDoiList.length}개
+                  </span>
+                </div>
+                <textarea
+                  id="manual-doi-input"
+                  value={manualDois}
+                  onChange={(e) => {
+                    setManualDois(e.target.value);
+                    localStorage.setItem('savedManualDois', e.target.value);
+                  }}
+                  placeholder="예: 10.1080/19942060.2020.1826360 (줄바꿈, 쉼표 또는 공백 구분)"
+                  className="w-full resize-none h-[90px] rounded-xl border border-slate-200 p-3 text-sm font-mono focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all placeholder:text-slate-400 placeholder:font-sans"
+                  disabled={isProcessing}
+                />
+              </div>
+
               {/* Date Filters */}
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -1144,7 +1259,7 @@ export default function App() {
               <div className="mt-2 flex gap-3">
                 <button
                   onClick={executeSearch}
-                  disabled={isProcessing || (!fundingNumber.trim() && !authorId.trim())}
+                  disabled={isProcessing || (!fundingNumber.trim() && !authorId.trim() && manualDoiList.length === 0)}
                   className="flex-1 bg-blue-600 hover:bg-blue-700 text-white font-medium py-3 px-4 rounded-xl transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 shadow-sm"
                 >
                   {isProcessing ? (
@@ -1161,7 +1276,7 @@ export default function App() {
                 </button>
                 <button
                   onClick={clearAll}
-                  disabled={isProcessing || (!fundingNumber && !authorId && !excludedScopusIds && publications.length === 0)}
+                  disabled={isProcessing || (!fundingNumber && !authorId && !excludedScopusIds && !manualDois && publications.length === 0)}
                   className="bg-slate-100 hover:bg-slate-200 text-slate-700 p-3 rounded-xl transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                   title="모두 초기화"
                 >
@@ -1205,7 +1320,9 @@ export default function App() {
                         <div className="flex items-center justify-between">
                           <div className="truncate pr-2">
                             <span className="font-mono font-medium">{t.condition}</span>
-                            <span className="text-[10px] text-slate-400 ml-1">({t.type === 'funding' ? '과제' : '저자'})</span>
+                            <span className="text-[10px] text-slate-400 ml-1">
+                              ({t.type === 'funding' ? '과제' : t.type === 'author' ? '저자' : 'DOI'})
+                            </span>
                           </div>
                           <div className="shrink-0 font-medium">
                             {t.success ? `${t.retrievedCount}건` : '실패'}
@@ -1326,7 +1443,7 @@ export default function App() {
                   <div className="h-full flex flex-col items-center justify-center text-slate-400 space-y-3">
                     <FileText className="w-12 h-12 opacity-20" />
                     <p className="text-sm font-medium">
-                      {isProcessing ? 'Scopus에서 논문을 검색하고 있습니다...' : 'Funding Number 또는 Author ID를 입력 후 검색하세요.'}
+                      {isProcessing ? 'Scopus에서 논문을 검색하고 있습니다...' : 'Funding Number, Author ID 또는 추가할 DOI를 입력 후 검색하세요.'}
                     </p>
                   </div>
                 ) : filteredPublications.length === 0 ? (
@@ -1373,6 +1490,11 @@ export default function App() {
                               {pub.searchSource === 'Author' && (
                                 <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
                                   Author
+                                </span>
+                              )}
+                              {pub.searchSource === 'Manual' && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-violet-50 text-violet-700 border border-violet-200">
+                                  DOI
                                 </span>
                               )}
                               {sourceFilter === 'Excluded' && (
@@ -1467,6 +1589,11 @@ export default function App() {
                               {pub.matchedAuthorIds.length > 0 && (
                                 <div className="text-amber-800 font-mono text-[10px] truncate max-w-[150px]" title={`저자: ${pub.matchedAuthorIds.join(', ')}`}>
                                   저자: {pub.matchedAuthorIds.join(', ')}
+                                </div>
+                              )}
+                              {pub.matchedManualDois && pub.matchedManualDois.length > 0 && (
+                                <div className="text-violet-700 font-mono text-[10px] truncate max-w-[150px]" title={`DOI: ${pub.matchedManualDois.join(', ')}`}>
+                                  DOI: {pub.matchedManualDois.join(', ')}
                                 </div>
                               )}
                             </div>
