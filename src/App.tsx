@@ -805,7 +805,7 @@ export default function App() {
 
     const querySpecs: QuerySpec[] = [];
 
-    // Date range clause (applies to funding & author queries; bypassed for explicitly added DOIs)
+    // Date range clause (Scopus year-level pre-filter for funding & author; exact month filter applied to all results below)
     let dateClause = '';
     if (startMonth.trim() || endMonth.trim()) {
       const sYear = startMonth ? startMonth.split('-')[0] : '1950';
@@ -947,6 +947,24 @@ export default function App() {
       }
     };
 
+    // Month range filter helper applied to all search conditions (including manually added DOIs)
+    const isWithinMonthRange = (entry: any): boolean => {
+      if (!startMonth && !endMonth) return true;
+      const sMonthStr = startMonth || '1900-01';
+      const eMonthStr = endMonth || '2999-12';
+      const coverDate = (entry['prism:coverDate'] || '').trim(); // YYYY-MM-DD or YYYY
+      if (!coverDate) return true;
+      if (coverDate.length >= 7) {
+        const entryMonth = coverDate.substring(0, 7);
+        return entryMonth >= sMonthStr && entryMonth <= eMonthStr;
+      }
+      if (coverDate.length >= 4) {
+        const entryYear = coverDate.substring(0, 4);
+        return entryYear >= sMonthStr.substring(0, 4) && entryYear <= eMonthStr.substring(0, 4);
+      }
+      return true;
+    };
+
     // Construct concurrency tasks
     const tasks = querySpecs.map((spec) => async () => {
       const taskLabel = spec.type === 'funding' ? 'Funding Number' : spec.type === 'author' ? 'Author ID' : 'DOI';
@@ -955,27 +973,18 @@ export default function App() {
         const result = await fetchAllResultsForQuery(spec.queryString);
         if (result.incomplete) anyIncomplete = true;
 
-        let filteredEntries = result.entries;
+        let candidateEntries = result.entries;
 
-        if (spec.type === 'doi') {
+        if (spec.type === 'doi' && candidateEntries.length === 0) {
           // If Scopus has no record for this manually added DOI, fall back to OpenAlex
-          if (filteredEntries.length === 0) {
-            const fallbackEntry = await fetchOpenAlexEntryByDoi(spec.value);
-            if (fallbackEntry) {
-              filteredEntries = [fallbackEntry];
-            }
+          const fallbackEntry = await fetchOpenAlexEntryByDoi(spec.value);
+          if (fallbackEntry) {
+            candidateEntries = [fallbackEntry];
           }
-        } else if (startMonth || endMonth) {
-          // Apply month range filter locally for Funding/Author searches
-          const sMonthStr = startMonth || '1900-01';
-          const eMonthStr = endMonth || '2999-12';
-          filteredEntries = result.entries.filter((entry: any) => {
-            const coverDate = entry['prism:coverDate']; // YYYY-MM-DD
-            if (!coverDate) return true;
-            const entryMonth = coverDate.substring(0, 7);
-            return entryMonth >= sMonthStr && entryMonth <= eMonthStr;
-          });
         }
+
+        // Apply startMonth / endMonth filter locally to all results (including manual DOIs)
+        const filteredEntries = candidateEntries.filter(isWithinMonthRange);
 
         // Merge entries into central collection
         for (const entry of filteredEntries) {
@@ -986,7 +995,7 @@ export default function App() {
           condition: spec.value,
           type: spec.type,
           success: true,
-          totalFound: Math.max(result.totalResults, filteredEntries.length),
+          totalFound: Math.max(result.totalResults, candidateEntries.length),
           retrievedCount: filteredEntries.length,
           incomplete: result.incomplete,
         });
@@ -995,13 +1004,16 @@ export default function App() {
           // Attempt OpenAlex fallback even if Scopus lookup failed
           const fallbackEntry = await fetchOpenAlexEntryByDoi(spec.value);
           if (fallbackEntry) {
-            mergeEntry(fallbackEntry, spec.value, spec.type);
+            const matched = isWithinMonthRange(fallbackEntry);
+            if (matched) {
+              mergeEntry(fallbackEntry, spec.value, spec.type);
+            }
             taskResults.push({
               condition: spec.value,
               type: spec.type,
               success: true,
               totalFound: 1,
-              retrievedCount: 1,
+              retrievedCount: matched ? 1 : 0,
               incomplete: false,
             });
             return;
